@@ -23,6 +23,8 @@ import {
   ArrowUpDown,
   ArrowUp,
   ArrowDown,
+  Eye,
+  Video,
 } from 'lucide-react';
 import { ScenePrompt, VisualReference } from './App';
 import {
@@ -41,6 +43,7 @@ interface ShotLogViewProps {
   projectName?: string;
   generatingImageIndex?: number | null;
   onUpdateStoryboard: (updated: ScenePrompt[], actionLabel: string) => void;
+  onCameraMovementChange?: (sceneIndex: number, movementVal: string) => void;
   onOpenColorGradeForScene: (sceneIndex: number | null) => void;
   onGenerateImage?: (sceneIndex: number) => void;
   onJumpToSceneCard?: (sceneIndex: number) => void;
@@ -50,10 +53,86 @@ interface ShotLogViewProps {
 type ShotLogSortBy = 'scene-order' | 'duration' | 'group-name' | 'grade-intensity';
 type SortDirection = 'asc' | 'desc';
 
+const CAMERA_ANGLE_GROUPS: { label: string; options: { value: string; label: string }[] }[] = [
+  {
+    label: 'Camera Angles & Framing',
+    options: [
+      { value: 'Eye Level', label: 'Eye Level' },
+      { value: 'Low Angle', label: 'Low Angle' },
+      { value: 'High Angle', label: 'High Angle' },
+      { value: 'Dutch Angle', label: 'Dutch Angle (Tilted)' },
+      { value: 'Overhead / Bird\'s-Eye', label: 'Overhead / Bird\'s-Eye' },
+      { value: 'Worm\'s-Eye View', label: 'Worm\'s-Eye View' },
+      { value: 'Over-the-Shoulder', label: 'Over-the-Shoulder' },
+      { value: 'Wide Establishing', label: 'Wide Establishing' },
+      { value: 'Close-Up', label: 'Close-Up' },
+    ],
+  },
+  {
+    label: 'Dolly & Push',
+    options: [
+      { value: 'Dolly In', label: 'Dolly In (Push In)' },
+      { value: 'Dolly Out', label: 'Dolly Out (Pull Out)' },
+    ],
+  },
+  {
+    label: 'Pan & Tilt',
+    options: [
+      { value: 'Pan Left', label: 'Pan Left' },
+      { value: 'Pan Right', label: 'Pan Right' },
+      { value: 'Tilt Up', label: 'Tilt Up' },
+      { value: 'Tilt Down', label: 'Tilt Down' },
+    ],
+  },
+  {
+    label: 'Crane & Pedestal',
+    options: [
+      { value: 'Crane Up', label: 'Crane Up (Jib Ascend)' },
+      { value: 'Crane Down', label: 'Crane Down (Jib Descend)' },
+    ],
+  },
+  {
+    label: 'Tracking & Orbit',
+    options: [
+      { value: 'Tracking Left', label: 'Tracking Shot Left' },
+      { value: 'Tracking Right', label: 'Tracking Shot Right' },
+      { value: '360-Degree Arc', label: '360° Arc / Orbit' },
+    ],
+  },
+  {
+    label: 'Dynamic & Lens',
+    options: [
+      { value: 'Dolly Zoom', label: 'Dolly Zoom (Vertigo)' },
+      { value: 'Whip Pan', label: 'Whip Pan' },
+      { value: 'Dynamic Handheld', label: 'Dynamic Handheld' },
+      { value: 'FPV Drone Flythrough', label: 'FPV Drone Flythrough' },
+      { value: 'Zoom In', label: 'Zoom In' },
+      { value: 'Zoom Out', label: 'Zoom Out' },
+      { value: 'Static Lock-Off', label: 'Static Lock-Off' },
+    ],
+  },
+];
+
+const ALL_CAMERA_ANGLE_VALUES = new Set(
+  CAMERA_ANGLE_GROUPS.flatMap((g) => g.options.map((o) => o.value))
+);
+
+const CONSISTENCY_GROUP_ACCENTS = [
+  '#10b981', // emerald
+  '#06b6d4', // cyan
+  '#a855f7', // purple
+  '#f59e0b', // amber
+  '#ec4899', // pink
+  '#3b82f6', // blue
+  '#84cc16', // lime
+  '#f97316', // orange
+];
+
 interface AuditedShot {
   scene: ScenePrompt;
   index: number;
   grade: AppliedColorGradeMeta | null;
+  gradeKey: string | null;
   gradeIntensity: number;
   gradeIntensityLabel: string;
   linkedRefs: VisualReference[];
@@ -160,6 +239,7 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
   projectName,
   generatingImageIndex = null,
   onUpdateStoryboard,
+  onCameraMovementChange,
   onOpenColorGradeForScene,
   onGenerateImage,
   onJumpToSceneCard,
@@ -172,7 +252,10 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [layoutMode, setLayoutMode] = useState<'table' | 'contact-sheet'>('table');
   const [highlightedSceneId, setHighlightedSceneId] = useState<string | null>(null);
+  const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null);
   const [inspectIndex, setInspectIndex] = useState<number | null>(null);
+  const [visualConsistencyMode, setVisualConsistencyMode] = useState<boolean>(false);
+  const [focusedConsistencyGradeKey, setFocusedConsistencyGradeKey] = useState<string | null>(null);
 
   const handleSortByChange = (nextSort: ShotLogSortBy) => {
     setSortBy(nextSort);
@@ -181,6 +264,16 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
     } else {
       setSortDirection('asc');
     }
+  };
+
+  const handleToggleVisualConsistency = () => {
+    setVisualConsistencyMode((prev) => {
+      const next = !prev;
+      if (!next) {
+        setFocusedConsistencyGradeKey(null);
+      }
+      return next;
+    });
   };
 
   const refById = useMemo(() => {
@@ -235,12 +328,14 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
         consistency = !dominantKey || key === dominantKey ? 'dominant' : 'variant';
       }
 
+      const gradeKey = grade ? grade.profileId || grade.name : null;
       const { score: gradeIntensity, label: gradeIntensityLabel } = computeColorGradeIntensity(grade);
 
       return {
         scene,
         index,
         grade,
+        gradeKey,
         gradeIntensity,
         gradeIntensityLabel,
         linkedRefs,
@@ -260,12 +355,28 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
         ? 0
         : Math.round((dominantCount / storyboard.length) * 100);
 
-    const uniqueGrades = Array.from(gradeCounts.entries()).map(([key, val]) => ({
-      key,
-      name: val.grade.name,
-      count: val.count,
-      swatches: val.grade.swatches,
-    }));
+    const uniqueGrades = Array.from(gradeCounts.entries())
+      .sort((a, b) => b[1].count - a[1].count)
+      .map(([key, val], idx) => ({
+        key,
+        name: val.grade.name,
+        count: val.count,
+        swatches: val.grade.swatches,
+        accentColor: CONSISTENCY_GROUP_ACCENTS[idx % CONSISTENCY_GROUP_ACCENTS.length],
+      }));
+
+    const gradeGroupMap = new Map<
+      string,
+      { key: string; name: string; count: number; accentColor: string }
+    >();
+    uniqueGrades.forEach((g) => {
+      gradeGroupMap.set(g.key, {
+        key: g.key,
+        name: g.name,
+        count: g.count,
+        accentColor: g.accentColor,
+      });
+    });
 
     return {
       shots,
@@ -278,6 +389,7 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
       dominantCount,
       consistencyPct,
       uniqueGrades,
+      gradeGroupMap,
     };
   }, [storyboard, refById]);
 
@@ -343,6 +455,95 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
       return (a.index - b.index) * dir;
     });
   }, [auditSummary.shots, filterTab, gradeFilter, searchQuery, sortBy, sortDirection]);
+
+  // Resolve currently selected shot (for toolbar Camera Angle dropdown)
+  const activeSelectedShot = useMemo(() => {
+    if (selectedSceneId) {
+      const match = auditSummary.shots.find((s) => s.scene.id === selectedSceneId);
+      if (match) return match;
+    }
+    return filteredShots[0] || auditSummary.shots[0] || null;
+  }, [selectedSceneId, auditSummary.shots, filteredShots]);
+
+  // Update camera angle / movement on a specific scene
+  const handleCameraAngleUpdate = (sceneIndex: number, movementVal: string) => {
+    const label = movementVal === 'none' ? 'Auto / Unspecified' : movementVal;
+    if (onCameraMovementChange) {
+      onCameraMovementChange(sceneIndex, movementVal);
+      onNotification?.(`Scene ${sceneIndex + 1} camera angle set to ${label}`);
+      return;
+    }
+
+    const updated = storyboard.map((s, idx) => {
+      if (idx !== sceneIndex) return s;
+      const nextScene = { ...s, cameraMovement: movementVal };
+      if (nextScene.soraPrompt) {
+        const cleanSora = nextScene.soraPrompt
+          .replace(/\[Camera Movement:[^\]]+\]\s*/gi, '')
+          .replace(/^Camera movement:\s*[^.]+\.\s*/i, '')
+          .trim();
+        nextScene.soraPrompt =
+          movementVal && movementVal !== 'none'
+            ? `[Camera Movement: ${movementVal}] ${cleanSora}`
+            : cleanSora;
+      }
+      return nextScene;
+    });
+
+    onUpdateStoryboard(updated, `Updated Scene ${sceneIndex + 1} camera angle to ${label}`);
+    onNotification?.(`Scene ${sceneIndex + 1} camera angle set to ${label}`);
+  };
+
+  // Compute visual consistency highlight info for a shot
+  const getConsistencyVisualState = (item: AuditedShot) => {
+    if (!visualConsistencyMode) {
+      return {
+        isSharedHighlight: false,
+        isDimmed: false,
+        needsRegrade: false,
+        accentColor: null as string | null,
+        groupCount: 0,
+      };
+    }
+
+    const groupInfo = item.gradeKey ? auditSummary.gradeGroupMap.get(item.gradeKey) : undefined;
+    const groupCount = groupInfo?.count || 0;
+
+    if (focusedConsistencyGradeKey) {
+      if (focusedConsistencyGradeKey === '__ungraded__') {
+        const isUngraded = !item.gradeKey;
+        return {
+          isSharedHighlight: isUngraded,
+          isDimmed: !isUngraded,
+          needsRegrade: isUngraded,
+          accentColor: isUngraded ? '#f43f5e' : null,
+          groupCount: isUngraded ? auditSummary.ungradedCount : 0,
+        };
+      }
+      const matchesFocused = item.gradeKey === focusedConsistencyGradeKey;
+      const focusedGroup = auditSummary.gradeGroupMap.get(focusedConsistencyGradeKey);
+      return {
+        isSharedHighlight: matchesFocused,
+        isDimmed: !matchesFocused,
+        needsRegrade: !matchesFocused,
+        accentColor: matchesFocused ? focusedGroup?.accentColor || '#10b981' : null,
+        groupCount: matchesFocused ? groupCount : 0,
+      };
+    }
+
+    // Default Visual Consistency view: highlight all scenes sharing a color grade (>= 2 scenes),
+    // and flag ungraded or lone outlier shots as needing re-grading.
+    const isSharedGroup = Boolean(item.gradeKey && groupCount >= 2);
+    const isNeedsRegrade = !item.gradeKey || (groupCount === 1 && item.consistency === 'variant');
+
+    return {
+      isSharedHighlight: isSharedGroup,
+      isDimmed: false,
+      needsRegrade: isNeedsRegrade,
+      accentColor: isSharedGroup ? groupInfo?.accentColor || '#10b981' : null,
+      groupCount,
+    };
+  };
 
   // Apply a profile directly to a single scene from the Shot Log
   const handleQuickAssignGrade = (sceneId: string, sceneIndex: number, profileId: string) => {
@@ -696,21 +897,40 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
                     background: `linear-gradient(135deg, ${sw[0].hex} 0%, ${sw[1].hex} 45%, ${sw[2].hex} 80%, ${(sw[3] || sw[2]).hex} 100%)`,
                   }
                 : undefined;
+              const vcState = getConsistencyVisualState(item);
 
               return (
                 <button
                   key={item.scene.id}
                   type="button"
-                  onClick={() => scrollToShot(item.scene.id)}
-                  style={bgStyle}
+                  onClick={() => {
+                    setSelectedSceneId(item.scene.id);
+                    scrollToShot(item.scene.id);
+                  }}
+                  style={{
+                    ...bgStyle,
+                    ...(vcState.isSharedHighlight && vcState.accentColor
+                      ? { boxShadow: `inset 0 0 0 2px ${vcState.accentColor}` }
+                      : {}),
+                  }}
                   className={`flex-1 min-w-[6px] relative group transition-all hover:opacity-100 ${
-                    item.grade ? 'opacity-90' : 'bg-zinc-800/80 hover:bg-zinc-700'
+                    vcState.isDimmed
+                      ? 'opacity-25'
+                      : item.grade
+                      ? 'opacity-95'
+                      : 'bg-zinc-800/80 hover:bg-zinc-700'
                   } ${
-                    item.consistency === 'variant' ? 'ring-1 ring-inset ring-amber-400/80' : ''
+                    vcState.needsRegrade
+                      ? 'ring-1 ring-inset ring-rose-400/90'
+                      : item.consistency === 'variant'
+                      ? 'ring-1 ring-inset ring-amber-400/80'
+                      : ''
                   }`}
                   title={`Scene ${item.index + 1} (${item.scene.startTime || '0:00'}): ${
                     item.grade ? item.grade.name : 'Ungraded'
-                  }${item.hasImage ? ' [Image Ready]' : ' [No Image]'}`}
+                  }${item.hasImage ? ' [Image Ready]' : ' [No Image]'}${
+                    vcState.needsRegrade ? ' · Needs Re-grading' : ''
+                  }`}
                 >
                   {item.hasImage && (
                     <span className="absolute bottom-0.5 right-0.5 w-1 h-1 rounded-full bg-white/80 pointer-events-none" />
@@ -722,128 +942,268 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
         </div>
       </div>
 
-      {/* Filter & View Density Toolbar */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-[#111319] border border-white/10 rounded-xl p-3">
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {[
-            { id: 'all', label: `All Shots (${storyboard.length})` },
-            { id: 'with-images', label: `Generated Images (${auditSummary.withImagesCount})` },
-            { id: 'graded', label: `Graded (${auditSummary.gradedCount})` },
-            {
-              id: 'needs-audit',
-              label: `Audit Queue (${auditSummary.ungradedCount + auditSummary.variantCount})`,
-            },
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setFilterTab(tab.id as any)}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors ${
-                filterTab === tab.id
-                  ? 'bg-cyan-600 text-white shadow'
-                  : 'bg-white/5 text-gray-400 hover:text-white hover:bg-white/10'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap">
-          {/* Color Grade Profile Filter */}
-          <select
-            value={gradeFilter}
-            onChange={(e) => setGradeFilter(e.target.value)}
-            className="bg-black/60 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-gray-200 outline-none focus:border-purple-500"
-            title="Filter shots by applied color grade"
-          >
-            <option value="all">All Color Grades</option>
-            {auditSummary.uniqueGrades.map((g) => (
-              <option key={g.key} value={g.key}>
-                {g.name} ({g.count})
-              </option>
+      {/* Filter, Visual Consistency, Camera Angle & Sort Toolbar */}
+      <div className="bg-[#111319] border border-white/10 rounded-xl p-3 space-y-2.5">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {[
+              { id: 'all', label: `All Shots (${storyboard.length})` },
+              { id: 'with-images', label: `Generated Images (${auditSummary.withImagesCount})` },
+              { id: 'graded', label: `Graded (${auditSummary.gradedCount})` },
+              {
+                id: 'needs-audit',
+                label: `Audit Queue (${auditSummary.ungradedCount + auditSummary.variantCount})`,
+              },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setFilterTab(tab.id as any)}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                  filterTab === tab.id
+                    ? 'bg-cyan-600 text-white shadow'
+                    : 'bg-white/5 text-gray-400 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                {tab.label}
+              </button>
             ))}
-            {auditSummary.ungradedCount > 0 && (
-              <option value="ungraded">Ungraded Only ({auditSummary.ungradedCount})</option>
+
+            {/* Visual Consistency Toggle */}
+            <button
+              type="button"
+              onClick={handleToggleVisualConsistency}
+              aria-pressed={visualConsistencyMode}
+              className={`ml-0.5 px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-all flex items-center gap-1.5 ${
+                visualConsistencyMode
+                  ? 'bg-emerald-600/25 border-emerald-400/70 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.25)]'
+                  : 'bg-white/5 border-white/15 text-gray-300 hover:text-white hover:bg-white/10'
+              }`}
+              title="Highlight scenes sharing the same color grade so outlier and ungraded shots stand out for re-grading"
+            >
+              <Eye size={13} className={visualConsistencyMode ? 'text-emerald-300' : 'text-gray-400'} />
+              <span>Visual Consistency</span>
+              <span
+                className={`w-2 h-2 rounded-full transition-colors ${
+                  visualConsistencyMode ? 'bg-emerald-400 animate-pulse' : 'bg-gray-600'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* Selected Scene Camera Angle Dropdown */}
+            {activeSelectedShot && (
+              <div
+                className="flex items-center bg-black/60 border border-cyan-500/30 rounded-lg overflow-hidden focus-within:border-cyan-400"
+                title={`Update camera angle / movement for Scene ${activeSelectedShot.index + 1} (click any shot row to change selection)`}
+              >
+                <div className="pl-2 pr-1.5 py-1.5 text-[10px] font-mono font-bold text-cyan-300 bg-cyan-950/50 border-r border-white/10 flex items-center gap-1 whitespace-nowrap">
+                  <Video size={11} className="text-cyan-400 shrink-0" />
+                  <span>SC {String(activeSelectedShot.index + 1).padStart(2, '0')}</span>
+                </div>
+                <select
+                  value={activeSelectedShot.scene.cameraMovement || 'none'}
+                  onChange={(e) => handleCameraAngleUpdate(activeSelectedShot.index, e.target.value)}
+                  className="bg-transparent px-2 py-1.5 text-xs text-gray-200 outline-none cursor-pointer max-w-[185px]"
+                  aria-label={`Camera Angle for Scene ${activeSelectedShot.index + 1}`}
+                >
+                  <option value="none" className="bg-[#111319] text-gray-200">
+                    Camera Angle: Auto
+                  </option>
+                  {activeSelectedShot.scene.cameraMovement &&
+                    activeSelectedShot.scene.cameraMovement !== 'none' &&
+                    !ALL_CAMERA_ANGLE_VALUES.has(activeSelectedShot.scene.cameraMovement) && (
+                      <option
+                        value={activeSelectedShot.scene.cameraMovement}
+                        className="bg-[#111319] text-gray-200"
+                      >
+                        {activeSelectedShot.scene.cameraMovement}
+                      </option>
+                    )}
+                  {CAMERA_ANGLE_GROUPS.map((group) => (
+                    <optgroup key={group.label} label={group.label} className="bg-[#111319] text-gray-400">
+                      {group.options.map((opt) => (
+                        <option key={opt.value} value={opt.value} className="bg-[#111319] text-gray-200">
+                          {opt.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
             )}
-          </select>
 
-          {/* Sort Order Dropdown & Direction Toggle */}
-          <div className="flex items-center bg-black/60 border border-white/15 rounded-lg overflow-hidden focus-within:border-amber-500">
-            <div className="pl-2 pr-1 text-gray-500 flex items-center pointer-events-none">
-              <ArrowUpDown size={12} />
-            </div>
+            {/* Color Grade Profile Filter */}
             <select
-              value={sortBy}
-              onChange={(e) => handleSortByChange(e.target.value as ShotLogSortBy)}
-              className="bg-transparent py-1.5 pr-2 text-xs text-gray-200 outline-none cursor-pointer"
-              title="Sort shots by timeline order, duration, group name, or color grade intensity"
-              aria-label="Sort shots"
+              value={gradeFilter}
+              onChange={(e) => setGradeFilter(e.target.value)}
+              className="bg-black/60 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-gray-200 outline-none focus:border-purple-500"
+              title="Filter shots by applied color grade"
             >
-              <option value="scene-order" className="bg-[#111319] text-gray-200">
-                Sort: Scene Order
-              </option>
-              <option value="duration" className="bg-[#111319] text-gray-200">
-                Sort: Duration
-              </option>
-              <option value="group-name" className="bg-[#111319] text-gray-200">
-                Sort: Group Name
-              </option>
-              <option value="grade-intensity" className="bg-[#111319] text-gray-200">
-                Sort: Grade Intensity
-              </option>
+              <option value="all">All Color Grades</option>
+              {auditSummary.uniqueGrades.map((g) => (
+                <option key={g.key} value={g.key}>
+                  {g.name} ({g.count})
+                </option>
+              ))}
+              {auditSummary.ungradedCount > 0 && (
+                <option value="ungraded">Ungraded Only ({auditSummary.ungradedCount})</option>
+              )}
             </select>
-            <button
-              type="button"
-              onClick={() => setSortDirection((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
-              className="px-2 py-1.5 border-l border-white/10 text-gray-400 hover:text-white hover:bg-white/10 transition-colors flex items-center"
-              title={
-                sortDirection === 'asc'
-                  ? 'Ascending order — click to reverse'
-                  : 'Descending order — click to reverse'
-              }
-              aria-label={`Sort direction: ${sortDirection === 'asc' ? 'ascending' : 'descending'}`}
-            >
-              {sortDirection === 'asc' ? <ArrowUp size={13} /> : <ArrowDown size={13} />}
-            </button>
-          </div>
 
-          {/* Search */}
-          <div className="relative">
-            <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-500" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search shot, grade, ref..."
-              className="bg-black/60 border border-white/15 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-gray-500 outline-none focus:border-cyan-500 w-44 sm:w-52"
-            />
-          </div>
+            {/* Sort Order Dropdown & Direction Toggle */}
+            <div className="flex items-center bg-black/60 border border-white/15 rounded-lg overflow-hidden focus-within:border-amber-500">
+              <div className="pl-2 pr-1 text-gray-500 flex items-center pointer-events-none">
+                <ArrowUpDown size={12} />
+              </div>
+              <select
+                value={sortBy}
+                onChange={(e) => handleSortByChange(e.target.value as ShotLogSortBy)}
+                className="bg-transparent py-1.5 pr-2 text-xs text-gray-200 outline-none cursor-pointer"
+                title="Sort shots by timeline order, duration, group name, or color grade intensity"
+                aria-label="Sort shots"
+              >
+                <option value="scene-order" className="bg-[#111319] text-gray-200">
+                  Sort: Scene Order
+                </option>
+                <option value="duration" className="bg-[#111319] text-gray-200">
+                  Sort: Duration
+                </option>
+                <option value="group-name" className="bg-[#111319] text-gray-200">
+                  Sort: Group Name
+                </option>
+                <option value="grade-intensity" className="bg-[#111319] text-gray-200">
+                  Sort: Grade Intensity
+                </option>
+              </select>
+              <button
+                type="button"
+                onClick={() => setSortDirection((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
+                className="px-2 py-1.5 border-l border-white/10 text-gray-400 hover:text-white hover:bg-white/10 transition-colors flex items-center"
+                title={
+                  sortDirection === 'asc'
+                    ? 'Ascending order — click to reverse'
+                    : 'Descending order — click to reverse'
+                }
+                aria-label={`Sort direction: ${sortDirection === 'asc' ? 'ascending' : 'descending'}`}
+              >
+                {sortDirection === 'asc' ? <ArrowUp size={13} /> : <ArrowDown size={13} />}
+              </button>
+            </div>
 
-          {/* Layout Mode Toggle */}
-          <div className="flex items-center bg-black/60 p-0.5 rounded-lg border border-white/15">
-            <button
-              type="button"
-              onClick={() => setLayoutMode('table')}
-              className={`p-1.5 rounded-md transition-colors ${
-                layoutMode === 'table' ? 'bg-white/15 text-white' : 'text-gray-500 hover:text-gray-200'
-              }`}
-              title="Detailed Shot Log Table"
-            >
-              <List size={14} />
-            </button>
-            <button
-              type="button"
-              onClick={() => setLayoutMode('contact-sheet')}
-              className={`p-1.5 rounded-md transition-colors ${
-                layoutMode === 'contact-sheet' ? 'bg-white/15 text-white' : 'text-gray-500 hover:text-gray-200'
-              }`}
-              title="Visual Contact Sheet Grid"
-            >
-              <LayoutGrid size={14} />
-            </button>
+            {/* Search */}
+            <div className="relative">
+              <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-500" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search shot, grade, ref..."
+                className="bg-black/60 border border-white/15 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-gray-500 outline-none focus:border-cyan-500 w-40 sm:w-48"
+              />
+            </div>
+
+            {/* Layout Mode Toggle */}
+            <div className="flex items-center bg-black/60 p-0.5 rounded-lg border border-white/15">
+              <button
+                type="button"
+                onClick={() => setLayoutMode('table')}
+                className={`p-1.5 rounded-md transition-colors ${
+                  layoutMode === 'table' ? 'bg-white/15 text-white' : 'text-gray-500 hover:text-gray-200'
+                }`}
+                title="Detailed Shot Log Table"
+              >
+                <List size={14} />
+              </button>
+              <button
+                type="button"
+                onClick={() => setLayoutMode('contact-sheet')}
+                className={`p-1.5 rounded-md transition-colors ${
+                  layoutMode === 'contact-sheet' ? 'bg-white/15 text-white' : 'text-gray-500 hover:text-gray-200'
+                }`}
+                title="Visual Contact Sheet Grid"
+              >
+                <LayoutGrid size={14} />
+              </button>
+            </div>
           </div>
         </div>
+
+        {/* Visual Consistency Color-Grade Group Legend Bar */}
+        {visualConsistencyMode && (
+          <div className="pt-2.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 mr-1">
+                Grade Groups:
+              </span>
+              <button
+                type="button"
+                onClick={() => setFocusedConsistencyGradeKey(null)}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-bold border transition-colors ${
+                  focusedConsistencyGradeKey === null
+                    ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
+                    : 'bg-black/40 border-white/10 text-gray-400 hover:text-white'
+                }`}
+              >
+                All Shared Groups
+              </button>
+              {auditSummary.uniqueGrades.map((g) => {
+                const isFocused = focusedConsistencyGradeKey === g.key;
+                return (
+                  <button
+                    key={g.key}
+                    type="button"
+                    onClick={() =>
+                      setFocusedConsistencyGradeKey((curr) => (curr === g.key ? null : g.key))
+                    }
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-medium border flex items-center gap-1.5 transition-all ${
+                      isFocused
+                        ? 'bg-white/15 text-white shadow'
+                        : 'bg-black/40 border-white/10 text-gray-300 hover:border-white/25'
+                    }`}
+                    style={
+                      isFocused
+                        ? { borderColor: g.accentColor, boxShadow: `0 0 10px ${g.accentColor}40` }
+                        : undefined
+                    }
+                    title={`Click to highlight only scenes using "${g.name}" (${g.count} scene${g.count === 1 ? '' : 's'})`}
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/30"
+                      style={{ backgroundColor: g.accentColor }}
+                    />
+                    <span className="truncate max-w-[150px]">{g.name}</span>
+                    <span className="font-mono text-[10px] text-gray-400">({g.count})</span>
+                  </button>
+                );
+              })}
+              {auditSummary.ungradedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFocusedConsistencyGradeKey((curr) =>
+                      curr === '__ungraded__' ? null : '__ungraded__'
+                    )
+                  }
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium border flex items-center gap-1.5 transition-all ${
+                    focusedConsistencyGradeKey === '__ungraded__'
+                      ? 'bg-rose-950/60 border-rose-400 text-rose-200'
+                      : 'bg-black/40 border-rose-500/30 text-rose-300 hover:border-rose-400/60'
+                  }`}
+                >
+                  <AlertTriangle size={11} />
+                  <span>Ungraded ({auditSummary.ungradedCount})</span>
+                </button>
+              )}
+            </div>
+            <span className="text-[11px] text-gray-400">
+              {focusedConsistencyGradeKey
+                ? 'Matching grade highlighted · Dimmed shots need re-grading'
+                : 'Matching borders share a grade · Dashed rose tags need re-grading'}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Empty Filter State */}
@@ -874,15 +1234,32 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
           {filteredShots.map((item) => {
             const { scene, index, grade, gradeIntensity, gradeIntensityLabel, linkedRefs, hasImage, consistency } = item;
             const isHighlighted = highlightedSceneId === scene.id;
+            const isSelected = activeSelectedShot?.scene.id === scene.id;
             const isGeneratingThis = generatingImageIndex === index;
+            const vcState = getConsistencyVisualState(item);
 
             return (
               <div
                 key={scene.id}
                 id={`shotlog-row-${scene.id}`}
+                onClick={() => setSelectedSceneId(scene.id)}
+                style={
+                  vcState.isSharedHighlight && vcState.accentColor
+                    ? {
+                        borderColor: vcState.accentColor,
+                        boxShadow: `inset 4px 0 0 0 ${vcState.accentColor}, 0 0 0 1px ${vcState.accentColor}40`,
+                      }
+                    : undefined
+                }
                 className={`bg-[#12141b] border rounded-xl p-3.5 transition-all grid grid-cols-1 lg:grid-cols-12 gap-4 items-start ${
+                  vcState.isDimmed ? 'opacity-50 hover:opacity-90' : ''
+                } ${
                   isHighlighted
                     ? 'border-cyan-400 ring-2 ring-cyan-400/40'
+                    : vcState.needsRegrade
+                    ? 'border-dashed border-rose-500/70 bg-rose-950/10'
+                    : isSelected
+                    ? 'border-cyan-500/60 ring-1 ring-cyan-500/30'
                     : consistency === 'variant'
                     ? 'border-amber-500/35 hover:border-amber-500/60'
                     : 'border-white/10 hover:border-white/20'
@@ -992,40 +1369,76 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
                     <p className="text-xs text-gray-400 line-clamp-2 leading-relaxed">{scene.description}</p>
                   )}
 
-                  {/* Linked Cast / Visual References */}
-                  <div className="pt-1 border-t border-white/5 space-y-1.5">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-gray-500 flex items-center gap-1">
-                      <UserCheck size={11} className="text-teal-400" />
-                      <span>Linked Visual References ({linkedRefs.length})</span>
-                    </div>
-                    {linkedRefs.length > 0 ? (
-                      <div className="flex items-center gap-2 flex-wrap">
-                        {linkedRefs.map((ref) => (
-                          <div
-                            key={ref.id}
-                            className="flex items-center gap-1.5 bg-black/50 border border-white/10 rounded-lg pr-2 p-0.5"
-                            title={ref.description}
-                          >
-                            {ref.image ? (
-                              <img
-                                src={ref.image}
-                                alt={ref.name}
-                                className="w-6 h-6 rounded object-cover border border-white/10"
-                              />
-                            ) : (
-                              <div className="w-6 h-6 rounded bg-teal-950/60 border border-teal-500/30 flex items-center justify-center text-[10px] font-bold text-teal-300">
-                                {ref.name.charAt(0).toUpperCase()}
-                              </div>
-                            )}
-                            <span className="text-[11px] font-medium text-gray-200 max-w-[100px] truncate">
-                              {ref.name}
-                            </span>
-                          </div>
+                  {/* Camera Angle Selector + Linked Visual References */}
+                  <div className="pt-1 border-t border-white/5 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <label className="text-[10px] font-bold uppercase tracking-wider text-gray-500 flex items-center gap-1 shrink-0">
+                        <Video size={11} className="text-cyan-400" />
+                        <span>Camera Angle</span>
+                      </label>
+                      <select
+                        value={scene.cameraMovement || 'none'}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => handleCameraAngleUpdate(index, e.target.value)}
+                        className="flex-1 min-w-0 bg-black/60 border border-white/15 rounded-lg px-2 py-1 text-[11px] text-gray-200 outline-none focus:border-cyan-500"
+                        title={`Select camera angle or movement for Scene ${index + 1}`}
+                      >
+                        <option value="none" className="bg-[#111319] text-gray-200">
+                          Auto / Unspecified
+                        </option>
+                        {scene.cameraMovement &&
+                          scene.cameraMovement !== 'none' &&
+                          !ALL_CAMERA_ANGLE_VALUES.has(scene.cameraMovement) && (
+                            <option value={scene.cameraMovement} className="bg-[#111319] text-gray-200">
+                              {scene.cameraMovement}
+                            </option>
+                          )}
+                        {CAMERA_ANGLE_GROUPS.map((group) => (
+                          <optgroup key={group.label} label={group.label} className="bg-[#111319] text-gray-400">
+                            {group.options.map((opt) => (
+                              <option key={opt.value} value={opt.value} className="bg-[#111319] text-gray-200">
+                                {opt.label}
+                              </option>
+                            ))}
+                          </optgroup>
                         ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-gray-500 flex items-center gap-1">
+                        <UserCheck size={11} className="text-teal-400" />
+                        <span>Linked Visual References ({linkedRefs.length})</span>
                       </div>
-                    ) : (
-                      <span className="text-[11px] text-gray-600">No character or visual references linked</span>
-                    )}
+                      {linkedRefs.length > 0 ? (
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {linkedRefs.map((ref) => (
+                            <div
+                              key={ref.id}
+                              className="flex items-center gap-1.5 bg-black/50 border border-white/10 rounded-lg pr-2 p-0.5"
+                              title={ref.description}
+                            >
+                              {ref.image ? (
+                                <img
+                                  src={ref.image}
+                                  alt={ref.name}
+                                  className="w-6 h-6 rounded object-cover border border-white/10"
+                                />
+                              ) : (
+                                <div className="w-6 h-6 rounded bg-teal-950/60 border border-teal-500/30 flex items-center justify-center text-[10px] font-bold text-teal-300">
+                                  {ref.name.charAt(0).toUpperCase()}
+                                </div>
+                              )}
+                              <span className="text-[11px] font-medium text-gray-200 max-w-[100px] truncate">
+                                {ref.name}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-gray-600">No character or visual references linked</span>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -1066,28 +1479,59 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
                       )}
                     </div>
 
-                    {/* Consistency Status Pill */}
-                    <span
-                      className={`shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-md border flex items-center gap-1 ${
-                        consistency === 'dominant'
-                          ? 'bg-emerald-950/50 text-emerald-300 border-emerald-500/30'
-                          : consistency === 'variant'
-                          ? 'bg-amber-950/50 text-amber-300 border-amber-500/40'
-                          : 'bg-zinc-900 text-gray-400 border-white/10'
-                      }`}
-                    >
-                      {consistency === 'dominant' ? (
-                        <>
-                          <Check size={10} /> Master Look
-                        </>
-                      ) : consistency === 'variant' ? (
-                        <>
-                          <AlertTriangle size={10} /> Variant
-                        </>
-                      ) : (
-                        'Ungraded'
+                    {/* Consistency Status Pill / Visual Consistency Group Tag */}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {visualConsistencyMode && vcState.isSharedHighlight && vcState.accentColor && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (item.gradeKey) {
+                              setFocusedConsistencyGradeKey((curr) =>
+                                curr === item.gradeKey ? null : item.gradeKey
+                              );
+                            }
+                          }}
+                          style={{
+                            borderColor: vcState.accentColor,
+                            color: vcState.accentColor,
+                            backgroundColor: `${vcState.accentColor}1a`,
+                          }}
+                          className="text-[10px] font-bold px-2 py-0.5 rounded-md border flex items-center gap-1 transition-opacity hover:opacity-85"
+                          title="Click to isolate all scenes sharing this color grade"
+                        >
+                          <Eye size={10} />
+                          <span>Shared ({vcState.groupCount})</span>
+                        </button>
                       )}
-                    </span>
+                      {visualConsistencyMode && vcState.needsRegrade ? (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-md border bg-rose-950/60 text-rose-300 border-rose-500/50 flex items-center gap-1">
+                          <AlertTriangle size={10} /> Needs Re-grading
+                        </span>
+                      ) : (
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-md border flex items-center gap-1 ${
+                            consistency === 'dominant'
+                              ? 'bg-emerald-950/50 text-emerald-300 border-emerald-500/30'
+                              : consistency === 'variant'
+                              ? 'bg-amber-950/50 text-amber-300 border-amber-500/40'
+                              : 'bg-zinc-900 text-gray-400 border-white/10'
+                          }`}
+                        >
+                          {consistency === 'dominant' ? (
+                            <>
+                              <Check size={10} /> Master Look
+                            </>
+                          ) : consistency === 'variant' ? (
+                            <>
+                              <AlertTriangle size={10} /> Variant
+                            </>
+                          ) : (
+                            'Ungraded'
+                          )}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   {/* Swatches with hex legend */}
@@ -1187,14 +1631,31 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
           {filteredShots.map((item) => {
             const { scene, index, grade, gradeIntensity, linkedRefs, hasImage, consistency } = item;
             const isHighlighted = highlightedSceneId === scene.id;
+            const isSelected = activeSelectedShot?.scene.id === scene.id;
+            const vcState = getConsistencyVisualState(item);
 
             return (
               <div
                 key={scene.id}
                 id={`shotlog-row-${scene.id}`}
-                className={`bg-[#12141b] border rounded-xl overflow-hidden flex flex-col transition-all ${
+                onClick={() => setSelectedSceneId(scene.id)}
+                style={
+                  vcState.isSharedHighlight && vcState.accentColor
+                    ? {
+                        borderColor: vcState.accentColor,
+                        boxShadow: `0 0 0 2px ${vcState.accentColor}55`,
+                      }
+                    : undefined
+                }
+                className={`bg-[#12141b] border rounded-xl overflow-hidden flex flex-col transition-all cursor-pointer ${
+                  vcState.isDimmed ? 'opacity-45 hover:opacity-90' : ''
+                } ${
                   isHighlighted
                     ? 'border-cyan-400 ring-2 ring-cyan-400/40'
+                    : vcState.needsRegrade
+                    ? 'border-dashed border-rose-500/75'
+                    : isSelected
+                    ? 'border-cyan-500/60 ring-1 ring-cyan-500/30'
                     : consistency === 'variant'
                     ? 'border-amber-500/40'
                     : 'border-white/10 hover:border-white/25'
@@ -1276,6 +1737,19 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
                       {scene.groupName || `Scene ${index + 1}`} · {Number(scene.duration || 4).toFixed(1)}s
                       {grade ? ` · Int ${gradeIntensity}` : ''}
                     </p>
+                    {visualConsistencyMode && vcState.needsRegrade && (
+                      <div className="text-[10px] font-bold text-rose-300 flex items-center gap-1">
+                        <AlertTriangle size={10} /> Needs Re-grading
+                      </div>
+                    )}
+                    {visualConsistencyMode && vcState.isSharedHighlight && vcState.accentColor && (
+                      <div
+                        className="text-[10px] font-bold flex items-center gap-1"
+                        style={{ color: vcState.accentColor }}
+                      >
+                        <Eye size={10} /> Shared Grade ({vcState.groupCount} shots)
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-between pt-2 border-t border-white/5 gap-2">
@@ -1424,6 +1898,41 @@ export const ShotLogView: React.FC<ShotLogViewProps> = ({
                   {inspectedShot.grade?.contrast && (
                     <div className="text-xs text-gray-500">Contrast: {inspectedShot.grade.contrast}</div>
                   )}
+                </div>
+
+                {/* Camera Angle Selector in Lightbox */}
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1">
+                    <Video size={11} /> Camera Angle / Movement
+                  </div>
+                  <select
+                    value={inspectedShot.scene.cameraMovement || 'none'}
+                    onChange={(e) => handleCameraAngleUpdate(inspectIndex, e.target.value)}
+                    className="w-full bg-black/50 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-gray-200 outline-none focus:border-cyan-500"
+                  >
+                    <option value="none" className="bg-[#111319] text-gray-200">
+                      Auto / Unspecified
+                    </option>
+                    {inspectedShot.scene.cameraMovement &&
+                      inspectedShot.scene.cameraMovement !== 'none' &&
+                      !ALL_CAMERA_ANGLE_VALUES.has(inspectedShot.scene.cameraMovement) && (
+                        <option
+                          value={inspectedShot.scene.cameraMovement}
+                          className="bg-[#111319] text-gray-200"
+                        >
+                          {inspectedShot.scene.cameraMovement}
+                        </option>
+                      )}
+                    {CAMERA_ANGLE_GROUPS.map((group) => (
+                      <optgroup key={group.label} label={group.label} className="bg-[#111319] text-gray-400">
+                        {group.options.map((opt) => (
+                          <option key={opt.value} value={opt.value} className="bg-[#111319] text-gray-200">
+                            {opt.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
                 </div>
 
                 <div className="space-y-1.5">

@@ -190,6 +190,217 @@ interface Beat {
     groupName?: string;
 }
 
+const splitTextAcrossParts = (text: string, parts: number): string[] => {
+  const trimmed = (text || '').trim();
+  if (parts <= 1) return [trimmed];
+  if (!trimmed || /^\[instrumental\]$/i.test(trimmed)) {
+    return Array.from({ length: parts }, (_, idx) =>
+      trimmed ? (parts > 1 ? `${trimmed} (Shot ${idx + 1}/${parts})` : trimmed) : `[Instrumental] (Shot ${idx + 1}/${parts})`
+    );
+  }
+
+  // Try splitting by explicit line breaks or sentence/comma boundaries first
+  const lines = trimmed.split(/\n+/).map(l => l.trim()).filter(Boolean);
+  if (lines.length >= parts) {
+    const out: string[] = [];
+    for (let i = 0; i < parts; i++) {
+      const start = Math.floor((i * lines.length) / parts);
+      const end = Math.floor(((i + 1) * lines.length) / parts);
+      out.push(lines.slice(start, Math.max(start + 1, end)).join(' / '));
+    }
+    return out;
+  }
+
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length >= parts * 3) {
+    const out: string[] = [];
+    for (let i = 0; i < parts; i++) {
+      const start = Math.floor((i * words.length) / parts);
+      const end = Math.floor(((i + 1) * words.length) / parts);
+      out.push(words.slice(start, Math.max(start + 1, end)).join(' '));
+    }
+    return out;
+  }
+
+  return Array.from({ length: parts }, (_, idx) =>
+    idx === 0 ? trimmed : `${trimmed} (cont. ${idx + 1}/${parts})`
+  );
+};
+
+const computeBalancedSplitDurations = (totalDur: number, minSec: number, maxSec: number): number[] => {
+  const safeMin = Math.max(2, Math.min(minSec, maxSec));
+  const safeMax = Math.max(safeMin + 1, maxSec);
+  const ideal = (safeMin + safeMax) / 2;
+
+  if (totalDur <= safeMax) {
+    return [Math.round(totalDur * 10) / 10];
+  }
+
+  const minParts = Math.ceil(totalDur / safeMax);
+  const maxParts = Math.max(minParts, Math.floor(totalDur / safeMin));
+  const idealParts = Math.round(totalDur / ideal);
+  const parts = Math.max(minParts, Math.min(maxParts, idealParts));
+
+  const base = Math.floor((totalDur / parts) * 10) / 10;
+  const durations = Array.from({ length: parts }, () => base);
+  let remainder = Math.round((totalDur - base * parts) * 10); // in tenths of a second
+
+  let idx = 0;
+  while (remainder > 0 && idx < parts * 2) {
+    const slot = idx % parts;
+    if (durations[slot] + 0.1 <= safeMax + 0.001) {
+      durations[slot] = Math.round((durations[slot] + 0.1) * 10) / 10;
+      remainder -= 1;
+    }
+    idx++;
+  }
+  return durations;
+};
+
+/**
+ * Guarantees every beat stays within [minSec, maxSec] (default 5-10s for AI video clips)
+ * by scaling to the track duration first, splitting oversized beats into balanced shots,
+ * merging/rebalancing short crumbs, and distributing rounding drift without exceeding maxSec.
+ */
+const enforceBeatDurationBounds = (
+  rawBeats: Beat[],
+  minSec: number,
+  maxSec: number,
+  totalTargetDuration?: number
+): Beat[] => {
+  if (!rawBeats || rawBeats.length === 0) return [];
+
+  const safeMin = Math.max(2, Math.min(minSec, maxSec));
+  const safeMax = Math.max(safeMin + 1, maxSec);
+  const ideal = Math.round(((safeMin + safeMax) / 2) * 10) / 10;
+
+  let working: Beat[] = rawBeats.map(b => ({
+    ...b,
+    duration: Math.max(1, Number(b.duration) || ideal),
+  }));
+
+  // 1. Scale proportionally to exact audio duration BEFORE splitting so scaling never inflates shots past maxSec
+  if (totalTargetDuration && totalTargetDuration > 0) {
+    const currentTotal = working.reduce((acc, b) => acc + (b.duration || ideal), 0);
+    if (currentTotal > 0 && Math.abs(currentTotal - totalTargetDuration) > 0.1) {
+      const factor = totalTargetDuration / currentTotal;
+      working = working.map(b => ({
+        ...b,
+        duration: Math.max(1, Math.round((b.duration || ideal) * factor * 10) / 10),
+      }));
+    }
+  }
+
+  // 2. Split any beat longer than safeMax into balanced chunks inside [safeMin, safeMax]
+  const splitBeats: Beat[] = [];
+  for (const beat of working) {
+    const dur = beat.duration || ideal;
+    if (dur <= safeMax) {
+      splitBeats.push({ ...beat, duration: Math.round(dur * 10) / 10 });
+    } else {
+      const chunkDurations = computeBalancedSplitDurations(dur, safeMin, safeMax);
+      const lyricParts = splitTextAcrossParts(beat.lyric || '', chunkDurations.length);
+      chunkDurations.forEach((chunkDur, idx) => {
+        const angleHint =
+          idx === 0
+            ? ''
+            : idx === 1
+            ? 'Cut to alternate camera angle continuing the moment.'
+            : 'Cut to closer or dynamic framing advancing the sequence.';
+        splitBeats.push({
+          ...beat,
+          lyric: lyricParts[idx] || beat.lyric || '',
+          beat: beat.beat
+            ? `${beat.beat}${chunkDurations.length > 1 ? ` (Part ${idx + 1}/${chunkDurations.length}${angleHint ? ` — ${angleHint}` : ''})` : ''}`
+            : angleHint || undefined,
+          duration: chunkDur,
+        });
+      });
+    }
+  }
+
+  // 3. Merge or rebalance beats shorter than safeMin so scenes stay comfortably within [safeMin, safeMax]
+  const balanced: Beat[] = [];
+  for (let i = 0; i < splitBeats.length; i++) {
+    const current = { ...splitBeats[i] };
+    const dur = current.duration || ideal;
+
+    if (dur < safeMin && balanced.length > 0) {
+      const prev = balanced[balanced.length - 1];
+      const prevDur = prev.duration || ideal;
+      const combined = Math.round((prevDur + dur) * 10) / 10;
+
+      if (combined <= safeMax) {
+        const prevIsInst = /^\[instrumental\]/i.test((prev.lyric || '').trim());
+        const currIsInst = /^\[instrumental\]/i.test((current.lyric || '').trim());
+        prev.duration = combined;
+        if (!currIsInst && current.lyric) {
+          prev.lyric = prevIsInst || !prev.lyric ? current.lyric : `${prev.lyric} / ${current.lyric}`;
+        }
+        if (current.beat && prev.beat !== current.beat) {
+          prev.beat = prev.beat ? `${prev.beat} ${current.beat}` : current.beat;
+        }
+        continue;
+      } else if (combined >= safeMin * 2 && combined <= safeMax * 2) {
+        // Rebalance pair evenly so both land squarely inside [safeMin, safeMax]
+        const firstHalf = Math.round((combined / 2) * 10) / 10;
+        const secondHalf = Math.round((combined - firstHalf) * 10) / 10;
+        prev.duration = firstHalf;
+        current.duration = secondHalf;
+      }
+    }
+    balanced.push(current);
+  }
+
+  // Handle a very short first beat by merging/rebalancing with the second beat
+  if (balanced.length > 1 && (balanced[0].duration || 0) < safeMin) {
+    const first = balanced[0];
+    const second = balanced[1];
+    const combined = Math.round(((first.duration || 0) + (second.duration || 0)) * 10) / 10;
+    if (combined <= safeMax) {
+      const firstIsInst = /^\[instrumental\]/i.test((first.lyric || '').trim());
+      const secondIsInst = /^\[instrumental\]/i.test((second.lyric || '').trim());
+      second.duration = combined;
+      if (!firstIsInst && first.lyric) {
+        second.lyric = secondIsInst || !second.lyric ? first.lyric : `${first.lyric} / ${second.lyric}`;
+      }
+      balanced.shift();
+    } else if (combined >= safeMin * 2 && combined <= safeMax * 2) {
+      const firstHalf = Math.round((combined / 2) * 10) / 10;
+      first.duration = firstHalf;
+      second.duration = Math.round((combined - firstHalf) * 10) / 10;
+    }
+  }
+
+  // 4. Final drift distribution to hit totalTargetDuration without pushing any beat above safeMax
+  if (totalTargetDuration && totalTargetDuration > 0 && balanced.length > 0) {
+    let diffTenths = Math.round(
+      (totalTargetDuration - balanced.reduce((acc, b) => acc + (b.duration || 0), 0)) * 10
+    );
+    let safety = 0;
+    while (diffTenths !== 0 && safety < 500) {
+      safety++;
+      let adjusted = false;
+      const step = diffTenths > 0 ? 0.1 : -0.1;
+      for (let i = balanced.length - 1; i >= 0 && diffTenths !== 0; i--) {
+        const d = balanced[i].duration || ideal;
+        if (step > 0 && d + 0.1 <= safeMax + 0.001) {
+          balanced[i].duration = Math.round((d + 0.1) * 10) / 10;
+          diffTenths -= 1;
+          adjusted = true;
+        } else if (step < 0 && d - 0.1 >= safeMin - 0.001) {
+          balanced[i].duration = Math.round((d - 0.1) * 10) / 10;
+          diffTenths += 1;
+          adjusted = true;
+        }
+      }
+      if (!adjusted) break;
+    }
+  }
+
+  return balanced;
+};
+
 interface BatchGenState {
     generating: boolean;
     current: number;
@@ -761,6 +972,14 @@ export const App: React.FC = () => {
   const [aiEditorLoading, setAiEditorLoading] = useState(false);
   const [imageIntegrationLevel, setImageIntegrationLevel] = useState<'low' | 'balanced' | 'high'>('balanced');
   const [sceneSplitThreshold, setSceneSplitThreshold] = useState<number>(50);
+  const [targetMinSceneDuration, setTargetMinSceneDuration] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('audioarc_min_scene_duration'));
+    return Number.isFinite(saved) && saved >= 2 && saved <= 12 ? saved : 5;
+  });
+  const [targetMaxSceneDuration, setTargetMaxSceneDuration] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('audioarc_max_scene_duration'));
+    return Number.isFinite(saved) && saved >= 4 && saved <= 20 ? saved : 10;
+  });
   const [showBulkActionMenu, setShowBulkActionMenu] = useState<'camera' | 'transition' | null>(null);
   const [videoPromptModalSceneIndex, setVideoPromptModalSceneIndex] = useState<number | null>(null);
   const [showBatchVideoPromptModal, setShowBatchVideoPromptModal] = useState<boolean>(false);
@@ -1108,6 +1327,8 @@ export const App: React.FC = () => {
   useDebouncedStorage('audioarc_storyboard', storyboard, 1000, true); // Save storyboard with longer delay and IDB
   useDebouncedStorage('audioarc_audio_intensity', audioIntensityData, 1000, true);
   useDebouncedStorage('audioarc_scene_split_threshold', sceneSplitThreshold);
+  useDebouncedStorage('audioarc_min_scene_duration', targetMinSceneDuration);
+  useDebouncedStorage('audioarc_max_scene_duration', targetMaxSceneDuration);
   
   const ollamaConfig = { url: ollamaUrl, model: ollamaModel, provider, localProvider };
   useDebouncedStorage('audioarc_ollama_config', ollamaConfig);
@@ -1763,7 +1984,13 @@ export const App: React.FC = () => {
       const style = VISUAL_STYLES.find(s => s.id === selectedStyleId) || VISUAL_STYLES[0];
       const influenceList = getInfluenceDescriptions(selectedInfluences, customInfluences);
       const referenceContext = visualRefs.length > 0 ? `${visualRefs.map((r, i) => `CHARACTER ${i + 1}: "${r.name}" - Appearance: ${r.description}`).join('\n')}` : "";
-      const durationContext = audioDuration > 0 ? `Total Duration: ${Math.floor(audioDuration)}s.` : "";
+      const minDur = Math.max(2, Math.min(targetMinSceneDuration, targetMaxSceneDuration));
+      const maxDur = Math.max(minDur + 1, targetMaxSceneDuration);
+      const idealDur = Math.round(((minDur + maxDur) / 2) * 10) / 10;
+      const estimatedSceneCountHint = audioDuration > 0
+        ? `Aim for roughly ${Math.max(2, Math.ceil(audioDuration / maxDur))} to ${Math.max(3, Math.floor(audioDuration / minDur))} scenes so every scene fits strictly within ${minDur}-${maxDur} seconds (ideal ~${idealDur}s).`
+        : `Break longer verses, bridges, or passages into multiple distinct shots so each scene stays strictly between ${minDur} and ${maxDur} seconds.`;
+      const durationContext = audioDuration > 0 ? `Total Duration: ${Math.floor(audioDuration)}s. ${estimatedSceneCountHint}` : estimatedSceneCountHint;
       const thresholdContext = `Scene Splitting Sensitivity (0-100, higher means more sensitive to rhythmic changes): ${sceneSplitThreshold}`;
   
       setProgress('Breaking down the script...');
@@ -1773,7 +2000,8 @@ ${lyrics}
 Narrative: ${narrative}
 ${durationContext}
 ${thresholdContext}
-Output ONLY a valid JSON array of objects with keys: "lyric", "beat" (a one-sentence action), and optional "groupName". Ensure the JSON is clean and complete.`;
+HARD SCENE LENGTH RULE: Every scene MUST be between ${minDur} and ${maxDur} seconds (NEVER exceed ${maxDur} seconds). Split long lyrical lines or instrumental stretches into multiple visual shots.
+Output ONLY a valid JSON array of objects with keys: "lyric", "beat" (a one-sentence action), "duration" (number of seconds between ${minDur} and ${maxDur}), and optional "groupName". Ensure the JSON is clean and complete.`;
   
       let beatSheetJsonText = '';
       if (provider === 'gemini') {
@@ -1782,7 +2010,7 @@ Output ONLY a valid JSON array of objects with keys: "lyric", "beat" (a one-sent
           contents: beatSheetPrompt,
           config: {
             responseMimeType: 'application/json',
-            responseSchema: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { lyric: { type: Type.STRING }, beat: { type: Type.STRING }, groupName: { type: Type.STRING } }, required: ["lyric", "beat"] } }
+            responseSchema: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { lyric: { type: Type.STRING }, beat: { type: Type.STRING }, duration: { type: Type.NUMBER }, groupName: { type: Type.STRING } }, required: ["lyric", "beat"] } }
           }
         });
         updateUsage(beatSheetResult);
@@ -1792,11 +2020,18 @@ Output ONLY a valid JSON array of objects with keys: "lyric", "beat" (a one-sent
       }
   
       if (stopRef.current) return;
-      const beats: Beat[] = normalizeKeys(JSON.parse(cleanJSON(beatSheetJsonText)));
+      const rawBeats: Beat[] = normalizeKeys(JSON.parse(cleanJSON(beatSheetJsonText)));
       
-      if (!beats || beats.length === 0) {
+      if (!rawBeats || rawBeats.length === 0) {
           throw new Error("The AI failed to break down your script into scenes. Try simplifying your lyrics or narrative.");
       }
+
+      const beats: Beat[] = enforceBeatDurationBounds(
+        rawBeats,
+        minDur,
+        maxDur,
+        audioDuration > 0 ? Math.floor(audioDuration) : undefined
+      );
   
       let fullStoryboard: ScenePrompt[] = [];
       const BATCH_SIZE = 3;
@@ -1828,7 +2063,7 @@ Narrative: "${narrative}"
 CASTING:
 ${referenceContext ? referenceContext : "No specific character references provided."}
 
-SCENE LENGTH CONSTRAINT: Each scene MUST be between 4 and 10 seconds.
+SCENE LENGTH CONSTRAINT: Each scene MUST strictly match its provided beat duration and remain strictly between ${minDur} and ${maxDur} seconds (NEVER exceed ${maxDur}s).
 
 **PROMPT GENERATION RULES:**
 1.  **DESCRIPTION:** A concise, one-sentence summary of the visual beat.
@@ -1872,12 +2107,23 @@ IMPORTANT: Respond with ONLY a valid, complete JSON array of scene objects. Do n
             }
 
             const batchData: any[] = normalizeKeys(JSON.parse(cleanedBatchJson));
-            const processedBatch = batchData.map(d => ({ 
-                ...d, 
-                id: generateUUID(),
-                transitionIn: 'none',
-                transitionOut: 'none'
-            }));
+            const processedBatch = batchData.map((d, idx) => {
+                const beatDur = batch[idx]?.duration;
+                const rawDur = Number(d.duration);
+                const safeDuration =
+                  typeof beatDur === 'number' && beatDur >= minDur && beatDur <= maxDur
+                    ? beatDur
+                    : Number.isFinite(rawDur) && rawDur > 0
+                    ? Math.round(Math.max(minDur, Math.min(maxDur, rawDur)) * 10) / 10
+                    : idealDur;
+                return {
+                    ...d,
+                    duration: safeDuration,
+                    id: generateUUID(),
+                    transitionIn: 'none',
+                    transitionOut: 'none'
+                };
+            });
             fullStoryboard.push(...processedBatch);
             setStoryboard(recalcTimeline([...fullStoryboard]));
             setBatchGenState(prev => ({ ...prev, success: prev.success + 1 }));
@@ -1901,7 +2147,7 @@ IMPORTANT: Respond with ONLY a valid, complete JSON array of scene objects. Do n
                         `Stylistic slow-motion pan with dramatic lighting accents and shallow depth of field: ${textSnippet}`
                     ],
                     soraPrompt: `A cinematic video shot in ${styleName} aesthetic. ${textSnippet}. The camera moves smoothly through the scene capturing natural lifelike movements and authentic expressions with cinematic depth of field.`,
-                    duration: 4,
+                    duration: b.duration || idealDur,
                     groupName: b.groupName,
                     startTime: '00:00',
                     endTime: '00:00',
@@ -1985,24 +2231,28 @@ IMPORTANT: Respond with ONLY a valid, complete JSON array of scene objects. Do n
         const referenceContext = visualRefs.length > 0 ? `CASTING DIRECTIVE:\nMain Characters:\n${visualRefs.map((r, i) => `CHARACTER ${i+1}: "${r.name}" - Appearance: ${r.description}`).join('\n')}\n` : "";
 
         const exactDuration = Math.max(4, Math.floor(resolvedDuration));
+        const minDur = Math.max(2, Math.min(targetMinSceneDuration, targetMaxSceneDuration));
+        const maxDur = Math.max(minDur + 1, targetMaxSceneDuration);
+        const minExpectedScenes = Math.max(1, Math.ceil(exactDuration / maxDur));
+        const maxExpectedScenes = Math.max(minExpectedScenes, Math.floor(exactDuration / minDur));
         
         // --- STEP 1: Audio Breakdown ---
         setProgress('Listening and analyzing rhythm & lyrics...');
         const breakdownPrompt = {
             parts: [
                 { inlineData: { mimeType: audioMimeType, data: base64 } },
-                { text: `Listen carefully to this audio track (total duration: ${exactDuration} seconds). Transcribe the vocals/lyrics and divide the full ${exactDuration}-second track into timed music video scenes from start to finish.` }
+                { text: `Listen carefully to this audio track (total duration: ${exactDuration} seconds). Transcribe the vocals/lyrics and divide the full ${exactDuration}-second track into ${minExpectedScenes}-${maxExpectedScenes} timed music video scenes from start to finish, keeping EVERY scene strictly between ${minDur} and ${maxDur} seconds.` }
             ]
         };
-        const breakdownSystemInstruction = `You are a music video script supervisor. Listen to this audio and break it down into timed scenes.
+        const breakdownSystemInstruction = `You are a music video script supervisor. Listen to this audio and break it down into timed scenes optimized for AI video clip generation.
         
-GOAL: The sum of all 'duration' values MUST equal approximately ${exactDuration} seconds. Never return an empty array.
-CONSTRAINT: Individual scene durations must be between 4 and 10 seconds. Break longer lyrical or instrumental passages into multiple shots. If a section is instrumental, label lyric as "[Instrumental]".
+GOAL: The sum of all 'duration' values MUST equal approximately ${exactDuration} seconds, producing roughly ${minExpectedScenes} to ${maxExpectedScenes} scenes. Never return an empty array.
+HARD CONSTRAINT: Every individual scene duration MUST be strictly between ${minDur} and ${maxDur} seconds (NEVER over ${maxDur}s). Break longer lyrical verses, choruses, or instrumental passages into multiple sequential ${minDur}-${maxDur}s shots. If a section is instrumental, label lyric as "[Instrumental]".
 
 TASKS:
 1. Transcribe lyrics for each scene.
-2. Identify instrumental sections (Intros, Outros, Breaks).
-3. Assign a logical duration (number of seconds) to each scene to span the full ${exactDuration} seconds.
+2. Identify instrumental sections (Intros, Outros, Breaks) and split any long instrumental stretch into multiple ${minDur}-${maxDur}s scenes.
+3. Assign a logical duration (${minDur}-${maxDur} seconds) to each scene to span the full ${exactDuration} seconds.
 4. Group scenes by musical sections (e.g., Intro, Verse 1, Chorus, Bridge, Outro).
 
 OUTPUT: Return ONLY a valid JSON Array of objects with keys: "lyric" (string), "duration" (number), and "groupName" (string).`;
@@ -2067,21 +2317,9 @@ OUTPUT: Return ONLY a valid JSON Array of objects with keys: "lyric" (string), "
           throw new Error("Could not extract scenes from this audio track. Try trimming or using a shorter MP3/WAV track, or paste lyrics manually.");
         }
         
-        // Normalize durations to match exactDuration
-        const currentTotal = beats.reduce((acc, b) => acc + (b.duration || 0), 0);
-        if (currentTotal > 0 && Math.abs(currentTotal - exactDuration) > 0.1) {
-            const factor = exactDuration / currentTotal;
-            beats.forEach(b => {
-                b.duration = Math.round((b.duration || 4) * factor * 10) / 10;
-            });
-            // Final adjustment for rounding errors
-            const newTotal = beats.reduce((acc, b) => acc + (b.duration || 0), 0);
-            const diff = exactDuration - newTotal;
-            const lastBeat = beats[beats.length - 1];
-            if (lastBeat) {
-                lastBeat.duration = Math.round(((lastBeat.duration || 0) + diff) * 10) / 10;
-            }
-        }
+        // Normalize to exactDuration AND strictly enforce [minDur, maxDur] bounds
+        // (automatically splitting any oversized 12-20s beats into multiple balanced 5-10s shots!)
+        beats = enforceBeatDurationBounds(beats, minDur, maxDur, exactDuration);
 
         const extractedLyrics = beats.map(s => `[${s.groupName || 'Scene'}] ${s.lyric}`).join('\n');
         setLyrics(extractedLyrics);
@@ -2405,6 +2643,7 @@ Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "grou
     const result = snapScenesToBeats(storyboard, peaksToUse, audioDuration, {
       mode,
       minSceneDuration: minDur,
+      maxSceneDuration: Math.max(minDur + 1, targetMaxSceneDuration),
       fitAudioDuration: fitAudio,
       precision: 0.5
     });
@@ -2421,6 +2660,79 @@ Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "grou
       : `aligned to rhythm peaks!`;
 
     setNotification(`⚡ Snapped ${result.stats.totalScenes} scenes to beats (${result.stats.snappedCutsCount} cuts ${dropImpactText}, avg ${result.stats.avgDuration}s)`);
+    setTimeout(() => setNotification(null), 4500);
+  };
+
+  // Instantly split any existing scenes longer than targetMaxSceneDuration into balanced 5-10s AI video clips
+  const handleSplitLongScenes = () => {
+    if (!storyboard || storyboard.length === 0) return;
+
+    const minDur = Math.max(2, Math.min(targetMinSceneDuration, targetMaxSceneDuration));
+    const maxDur = Math.max(minDur + 1, targetMaxSceneDuration);
+    const overLimitCount = storyboard.filter(s => (s.duration || 4) > maxDur).length;
+
+    if (overLimitCount === 0) {
+      setNotification(`All ${storyboard.length} scenes are already within the ${minDur}-${maxDur}s range.`);
+      setTimeout(() => setNotification(null), 3500);
+      return;
+    }
+
+    pushToHistory(`Split ${overLimitCount} Long Scene(s) into ${minDur}-${maxDur}s Clips`, 'batch-edit');
+
+    const cutAngles = [
+      'Alternate medium close-up angle',
+      'Dynamic tracking reverse angle',
+      'Wide cinematic establishing angle',
+      'Intimate low-angle detail shot',
+    ];
+
+    const expanded: ScenePrompt[] = [];
+    storyboard.forEach((scene) => {
+      const dur = Number(scene.duration) || 4;
+      if (dur <= maxDur) {
+        expanded.push(scene);
+        return;
+      }
+
+      const chunkDurations = computeBalancedSplitDurations(dur, minDur, maxDur);
+      const lyricParts = splitTextAcrossParts(scene.lyric || '', chunkDurations.length);
+
+      chunkDurations.forEach((chunkDur, idx) => {
+        if (idx === 0) {
+          expanded.push({
+            ...scene,
+            lyric: lyricParts[0] || scene.lyric,
+            duration: chunkDur,
+          });
+        } else {
+          const cutCue = cutAngles[(idx - 1) % cutAngles.length];
+          expanded.push({
+            ...scene,
+            id: generateUUID(),
+            lyric: lyricParts[idx] || scene.lyric,
+            description: scene.description
+              ? `${scene.description} (Part ${idx + 1}/${chunkDurations.length} — ${cutCue})`
+              : `${cutCue} continuation`,
+            imagePrompt: scene.imagePrompt
+              ? `${scene.imagePrompt} ${cutCue}, seamless visual continuity with previous shot.`
+              : `${cutCue}, cinematic continuity shot.`,
+            soraPrompt: scene.soraPrompt
+              ? `${scene.soraPrompt} Seamless continuation cut from ${cutCue.toLowerCase()}.`
+              : scene.soraPrompt,
+            duration: chunkDur,
+            generatedImage: undefined,
+            imageFilename: undefined,
+            videoStatus: 'idle',
+            videoUrl: undefined,
+          });
+        }
+      });
+    });
+
+    const synced = recalcTimeline(expanded);
+    const addedCount = synced.length - storyboard.length;
+    setStoryboard(synced);
+    setNotification(`✂️ Split ${overLimitCount} long scene${overLimitCount === 1 ? '' : 's'} into ${minDur}-${maxDur}s clips (+${addedCount} new scene${addedCount === 1 ? '' : 's'}, ${synced.length} total).`);
     setTimeout(() => setNotification(null), 4500);
   };
 
@@ -6843,6 +7155,93 @@ The old city. The weeping wall. Let's all go and remember.
                 <div className="bg-[#121212] border border-white/10 rounded-xl p-4 shadow-lg shrink-0 flex flex-col justify-center">
                     <label className="text-xs font-bold text-gray-300 uppercase tracking-wider mb-3 flex items-center gap-2"><Clapperboard size={14} className="text-red-500"/> Director's Console</label>
                     <div className="flex flex-col gap-3 shrink-0">
+                        {/* Target Scene Length Control (AI Video Clip Sweet Spot: 5-10s) */}
+                        <div className="bg-black/50 border border-white/10 rounded-xl p-2.5 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-gray-300 flex items-center gap-1.5">
+                                    <Clock size={12} className="text-amber-400" />
+                                    Target Scene Length
+                                </span>
+                                <span className="text-[10px] font-mono font-bold text-amber-300 bg-amber-950/50 border border-amber-500/30 px-1.5 py-0.5 rounded">
+                                    {targetMinSceneDuration}s – {targetMaxSceneDuration}s
+                                </span>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2">
+                                <div className="flex items-center justify-between bg-[#151518] border border-white/10 rounded-lg px-2 py-1">
+                                    <span className="text-[10px] text-gray-400 font-semibold">Min</span>
+                                    <select
+                                        value={targetMinSceneDuration}
+                                        onChange={(e) => {
+                                            const nextMin = Number(e.target.value);
+                                            setTargetMinSceneDuration(nextMin);
+                                            if (nextMin >= targetMaxSceneDuration) {
+                                                setTargetMaxSceneDuration(Math.min(20, nextMin + 2));
+                                            }
+                                        }}
+                                        className="bg-transparent text-xs font-mono font-bold text-white outline-none cursor-pointer"
+                                        aria-label="Minimum scene duration in seconds"
+                                    >
+                                        {[3, 4, 5, 6, 7, 8].map(sec => (
+                                            <option key={sec} value={sec} className="bg-[#151518] text-white">{sec}s</option>
+                                        ))}
+                                    </select>
+                                </div>
+                                <div className="flex items-center justify-between bg-[#151518] border border-white/10 rounded-lg px-2 py-1">
+                                    <span className="text-[10px] text-gray-400 font-semibold">Max</span>
+                                    <select
+                                        value={targetMaxSceneDuration}
+                                        onChange={(e) => {
+                                            const nextMax = Number(e.target.value);
+                                            setTargetMaxSceneDuration(nextMax);
+                                            if (nextMax <= targetMinSceneDuration) {
+                                                setTargetMinSceneDuration(Math.max(2, nextMax - 2));
+                                            }
+                                        }}
+                                        className="bg-transparent text-xs font-mono font-bold text-white outline-none cursor-pointer"
+                                        aria-label="Maximum scene duration in seconds"
+                                    >
+                                        {[6, 8, 10, 12, 15].map(sec => (
+                                            <option key={sec} value={sec} className="bg-[#151518] text-white">{sec}s</option>
+                                        ))}
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-1">
+                                {[
+                                    { label: '4–6s Fast', min: 4, max: 6 },
+                                    { label: '5–8s', min: 5, max: 8 },
+                                    { label: '5–10s AI Std', min: 5, max: 10 },
+                                ].map((preset) => {
+                                    const active = targetMinSceneDuration === preset.min && targetMaxSceneDuration === preset.max;
+                                    return (
+                                        <button
+                                            key={preset.label}
+                                            type="button"
+                                            onClick={() => {
+                                                setTargetMinSceneDuration(preset.min);
+                                                setTargetMaxSceneDuration(preset.max);
+                                            }}
+                                            className={`flex-1 py-1 rounded-md text-[10px] font-bold transition-colors border ${
+                                                active
+                                                    ? 'bg-amber-600/25 border-amber-500/50 text-amber-200'
+                                                    : 'bg-white/5 border-white/10 text-gray-400 hover:text-white hover:bg-white/10'
+                                            }`}
+                                        >
+                                            {preset.label}
+                                        </button>
+                                    );
+                                })}
+                            </div>
+
+                            {audioDuration > 0 && (
+                                <div className="text-[10px] text-gray-400 font-mono text-center pt-0.5">
+                                    Est. ~{Math.max(1, Math.ceil(audioDuration / targetMaxSceneDuration))}–{Math.max(1, Math.floor(audioDuration / targetMinSceneDuration))} scenes for {formatTime(audioDuration)} track
+                                </div>
+                            )}
+                        </div>
+
                         <button onClick={handleAudioIntelligence} disabled={loading || !audioFile} className="w-full px-4 py-3 rounded-xl bg-[#1a1a1a] border border-white/10 hover:bg-white/5 text-gray-300 font-bold text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-2 hover:text-white disabled:opacity-50 relative">
                             <Wand2 size={16} className="text-green-400"/>
                             Audio Intelligence
@@ -7289,20 +7688,38 @@ The old city. The weeping wall. Let's all go and remember.
                                         </button>
                                     </div>
 
-                                    {/* Center Group: Audio Rhythm & Beat Snapping */}
-                                    {audioIntensityData && (
-                                        <div className="flex items-center gap-1.5 flex-wrap">
-                                            <span className="text-[9px] font-bold uppercase tracking-wider text-cyan-400/80 mr-1 hidden md:inline">Rhythm:</span>
-                                            <button onClick={() => handleSnapToBeats()} className="flex items-center gap-1 px-2.5 py-1 bg-cyan-950/80 text-cyan-300 border border-cyan-500/40 rounded-md text-[10px] hover:bg-cyan-900/60 font-bold transition-all uppercase whitespace-nowrap shadow-sm" title="Snap scene durations to audio peak drops">
-                                                <Zap size={11} className="text-amber-400 fill-amber-400"/> 
-                                                <span>Snap Beats</span>
-                                            </button>
-                                            <button onClick={() => setShowBeatSegmentationModal(true)} className="flex items-center gap-1 px-2.5 py-1 bg-pink-950/80 text-pink-300 border border-pink-500/40 rounded-md text-[10px] hover:bg-pink-900/60 font-bold transition-all uppercase whitespace-nowrap shadow-sm" title="Beat-Driven Scene Segmentation: Split long scenes at intensity shifts">
-                                                <Scissors size={11} className="text-pink-400"/> 
-                                                <span>Beat Split</span>
-                                            </button>
-                                        </div>
-                                    )}
+                                    {/* Center Group: Audio Rhythm, Beat Snapping & Long Scene Splitter */}
+                                    {(() => {
+                                        const longScenesCount = storyboard.filter(s => (s.duration || 4) > targetMaxSceneDuration).length;
+                                        if (!audioIntensityData && longScenesCount === 0) return null;
+                                        return (
+                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                                <span className="text-[9px] font-bold uppercase tracking-wider text-cyan-400/80 mr-1 hidden md:inline">Rhythm:</span>
+                                                {audioIntensityData && (
+                                                    <>
+                                                        <button onClick={() => handleSnapToBeats()} className="flex items-center gap-1 px-2.5 py-1 bg-cyan-950/80 text-cyan-300 border border-cyan-500/40 rounded-md text-[10px] hover:bg-cyan-900/60 font-bold transition-all uppercase whitespace-nowrap shadow-sm" title="Snap scene durations to audio peak drops">
+                                                            <Zap size={11} className="text-amber-400 fill-amber-400"/> 
+                                                            <span>Snap Beats</span>
+                                                        </button>
+                                                        <button onClick={() => setShowBeatSegmentationModal(true)} className="flex items-center gap-1 px-2.5 py-1 bg-pink-950/80 text-pink-300 border border-pink-500/40 rounded-md text-[10px] hover:bg-pink-900/60 font-bold transition-all uppercase whitespace-nowrap shadow-sm" title="Beat-Driven Scene Segmentation: Split long scenes at intensity shifts">
+                                                            <Scissors size={11} className="text-pink-400"/> 
+                                                            <span>Beat Split</span>
+                                                        </button>
+                                                    </>
+                                                )}
+                                                {longScenesCount > 0 && (
+                                                    <button
+                                                        onClick={handleSplitLongScenes}
+                                                        className="flex items-center gap-1 px-2.5 py-1 bg-amber-950/80 text-amber-300 border border-amber-500/50 rounded-md text-[10px] hover:bg-amber-900/60 font-bold transition-all uppercase whitespace-nowrap shadow-sm"
+                                                        title={`Automatically split ${longScenesCount} scene${longScenesCount === 1 ? '' : 's'} exceeding ${targetMaxSceneDuration}s into balanced ${targetMinSceneDuration}-${targetMaxSceneDuration}s AI video clips`}
+                                                    >
+                                                        <Scissors size={11} className="text-amber-400"/>
+                                                        <span>Split {longScenesCount} &gt;{targetMaxSceneDuration}s</span>
+                                                    </button>
+                                                )}
+                                            </div>
+                                        );
+                                    })()}
 
                                     {/* Right Group: Master Delivery & Export */}
                                     <div className="flex items-center gap-1.5 flex-wrap">
@@ -7359,6 +7776,7 @@ The old city. The weeping wall. Let's all go and remember.
                                     return activeKey !== undefined ? Number(activeKey) : null;
                                 })()}
                                 onUpdateStoryboard={handleApplyColorGradeUpdate}
+                                onCameraMovementChange={handleCameraMovementChange}
                                 onOpenColorGradeForScene={(idx) => {
                                     setColorGradeFocusSceneIndex(idx);
                                     setShowColorGradeModal(true);
